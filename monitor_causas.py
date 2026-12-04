@@ -1,59 +1,69 @@
 # monitor_causas.py
 """
-Bot de monitoreo de escritos del TDLC.
-Diseñado para correr en GitHub Actions cada 20 minutos.
-Las credenciales se leen desde variables de entorno (GitHub Secrets).
-El estado de escritos ya vistos se guarda en estado_escritos.json,
-que se persiste entre ejecuciones mediante un artefacto de GitHub Actions.
+Monitor de escritos del TDLC.
+
+Se ejecuta en GitHub Actions, disparado por cron-job.org vía workflow_dispatch.
+Credenciales en GitHub Secrets. El estado (escritos ya vistos) se guarda en
+estado_escritos.json, que el workflow commitea de vuelta al repo tras cada run.
+
+Uso:
+  python monitor_causas.py          revisión normal
+  python monitor_causas.py --init   registra lo existente sin enviar correos
+  python monitor_causas.py --force  si no hay novedades, envía correo de prueba
 """
 
 import os
 import sys
 import json
+import time
 import smtplib
 import datetime as dt
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from playwright.sync_api import sync_playwright
 
-# ── Rutas ────────────────────────────────────────────────────────────────────
+# ── Configuración ─────────────────────────────────────────────────────────────
 BASE_DIR    = Path(__file__).parent
 CAUSAS_FILE = BASE_DIR / "causas.json"
 ESTADO_FILE = BASE_DIR / "estado_escritos.json"
 
-# ── Credenciales desde variables de entorno ───────────────────────────────────
-EMAIL_FROM     = os.environ["EMAIL_FROM"]
-GMAIL_PASSWORD = os.environ["GMAIL_PASSWORD"]
+EMAIL_FROM       = os.environ["EMAIL_FROM"]
+GMAIL_PASSWORD   = os.environ["GMAIL_PASSWORD"]
 EMAIL_TO_DEFAULT = [e.strip() for e in os.environ["EMAIL_TO_DEFAULT"].split(",") if e.strip()]
 
 URL_BASE = "https://consultas.tdlc.cl"
+TZ       = ZoneInfo("America/Santiago")
 
-# ── Logging ───────────────────────────────────────────────────────────────────
+# Días hacia atrás que se revisan (hoy incluido). Con 3, un escrito de ayer
+# no se pierde aunque el bot no haya corrido antes de medianoche.
+VENTANA_DIAS   = int(os.environ.get("VENTANA_DIAS", "3"))
+# Días que se conserva un id en el estado (debe ser mayor que VENTANA_DIAS).
+RETENCION_DIAS = 10
+
+REST_TIMEOUT_MS = 20000
+REST_INTENTOS   = 3
+
+# ── Utilidades ────────────────────────────────────────────────────────────────
 def log(msg):
-    print(f"[{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
-
-# ── Hora Chile ────────────────────────────────────────────────────────────────
-def chile_offset_hours():
-    mes = dt.datetime.utcnow().month
-    return 4 if 4 <= mes <= 9 else 3
+    print(f"[{ahora_chile().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 def ahora_chile():
-    return dt.datetime.utcnow() - dt.timedelta(hours=chile_offset_hours())
+    return dt.datetime.now(TZ)
 
-def rango_hoy_chile_ms():
-    offset = chile_offset_hours()
-    ahora = ahora_chile()
-    inicio_chile = dt.datetime(ahora.year, ahora.month, ahora.day)
-    inicio_utc = inicio_chile + dt.timedelta(hours=offset)
-    fin_utc    = inicio_utc + dt.timedelta(days=1)
-    return int(inicio_utc.timestamp() * 1000), int(fin_utc.timestamp() * 1000)
+def ahora_ms():
+    return int(time.time() * 1000)
+
+def inicio_ventana_ms():
+    hoy = ahora_chile().date()
+    inicio = dt.datetime.combine(hoy - dt.timedelta(days=VENTANA_DIAS - 1), dt.time(0, 0), tzinfo=TZ)
+    return int(inicio.timestamp() * 1000)
 
 def fmt_fecha_ms(ms):
     if not isinstance(ms, (int, float)):
         return "N/A"
-    t = dt.datetime.utcfromtimestamp(ms / 1000) - dt.timedelta(hours=chile_offset_hours())
-    return t.strftime("%d-%m-%Y %H:%M")
+    return dt.datetime.fromtimestamp(ms / 1000, TZ).strftime("%d-%m-%Y %H:%M")
 
 # ── Estado ────────────────────────────────────────────────────────────────────
 def cargar_estado():
@@ -65,7 +75,22 @@ def cargar_estado():
     return {}
 
 def guardar_estado(estado):
-    ESTADO_FILE.write_text(json.dumps(estado, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = ESTADO_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(estado, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(ESTADO_FILE)
+
+def vistos_de(entrada):
+    """Devuelve {id: fechaIngreso_ms}. Acepta el formato antiguo (lista ids_vistos)."""
+    if not entrada:
+        return {}
+    if isinstance(entrada.get("vistos"), dict):
+        return dict(entrada["vistos"])
+    # Formato antiguo: sin fecha; se les asigna "ahora" para que expiren solos.
+    return {str(i): ahora_ms() for i in entrada.get("ids_vistos", [])}
+
+def podar(vistos):
+    limite = ahora_ms() - RETENCION_DIAS * 86_400_000
+    return {k: v for k, v in vistos.items() if not isinstance(v, (int, float)) or v >= limite}
 
 # ── Causas ────────────────────────────────────────────────────────────────────
 def cargar_causas():
@@ -73,92 +98,107 @@ def cargar_causas():
 
 def destinatarios_para(causa):
     """
-    Lee EMAIL_TO_CAUSAS, que es un JSON con este formato:
-      {"42572": ["a@mail.cl", "b@mail.cl"], "42509": ["c@mail.cl"]}
-    Si el idCausa no aparece, usa EMAIL_TO_DEFAULT.
+    EMAIL_TO_CAUSAS es un JSON: {"42572": ["a@mail.cl"], "42509": ["c@mail.cl"]}
+    Si el idCausa no aparece, se usa EMAIL_TO_DEFAULT.
     """
     raw = os.environ.get("EMAIL_TO_CAUSAS", "").strip()
     if raw:
         try:
             mapa = json.loads(raw)
             key = str(causa["idCausa"])
-            if key in mapa and mapa[key]:
+            if mapa.get(key):
                 return mapa[key]
         except Exception as e:
             log(f"⚠️ Error leyendo EMAIL_TO_CAUSAS: {e}")
     return EMAIL_TO_DEFAULT
 
 # ── Scraping ──────────────────────────────────────────────────────────────────
+FETCH_JS = """async ([url, ms]) => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), ms);
+    try {
+        const r = await fetch(url, {headers: {Accept: 'application/json'},
+                                    credentials: 'include', signal: ctrl.signal});
+        return {status: r.status, body: await r.text()};
+    } catch (e) {
+        return {status: 0, body: String(e)};
+    } finally {
+        clearTimeout(t);
+    }
+}"""
+
 def obtener_escritos(page, causa):
     api = f"{URL_BASE}/rest/escrito/pendientes/{causa['idCausa']}/true"
-    try:
-        resp_raw = page.evaluate(f"""() => {{
-            var xhr = new XMLHttpRequest();
-            xhr.open('GET', '{api}', false);
-            xhr.setRequestHeader('Accept', 'application/json');
-            try {{ xhr.send(); return xhr.status + '|' + xhr.responseText; }}
-            catch(e) {{ return 'ERR|' + e.toString(); }}
-        }}""")
-        status, _, body = resp_raw.partition("|")
-        if status != "200":
-            log(f"  ⚠️ Status {status} para idCausa={causa['idCausa']}")
-            return None
-        data = json.loads(body)
-        lista = data.get("results", data) if isinstance(data, dict) else data
-        return lista if isinstance(lista, list) else []
-    except Exception as e:
-        log(f"  ⚠️ Error REST/JSON: {e}")
-        return None
+    for intento in range(1, REST_INTENTOS + 1):
+        try:
+            r = page.evaluate(FETCH_JS, [api, REST_TIMEOUT_MS])
+            if r["status"] == 200:
+                data = json.loads(r["body"])
+                lista = data.get("results", data) if isinstance(data, dict) else data
+                return lista if isinstance(lista, list) else []
+            log(f"  ⚠️ Status {r['status']} (intento {intento}/{REST_INTENTOS}): {r['body'][:120]}")
+        except Exception as e:
+            log(f"  ⚠️ Error REST/JSON (intento {intento}/{REST_INTENTOS}): {e}")
+        time.sleep(3 * intento)
+    return None
+
+def bootstrap(page):
+    for intento in range(1, 3):
+        try:
+            page.goto(f"{URL_BASE}/estadoDiario", wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(2000)
+            return True
+        except Exception as e:
+            log(f"⚠️ Bootstrap falló (intento {intento}/2): {e}")
+            time.sleep(5)
+    return False
 
 def revisar_causas(causas, estado):
-    inicio_ms, fin_ms = rango_hoy_chile_ms()
-    log(f"Rango HOY Chile: [{inicio_ms} .. {fin_ms}]")
-    nuevos_por_causa = {}
+    """
+    Devuelve (resultados, n_errores). Cada resultado:
+      {"causa": ..., "nuevos": [...], "ventana": {id: fechaIngreso}}
+    No modifica el estado: eso se hace en main(), después de enviar el correo.
+    """
+    desde = inicio_ventana_ms()
+    log(f"Ventana: desde {fmt_fecha_ms(desde)} ({VENTANA_DIAS} día(s))")
+    resultados, errores = [], 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page    = browser.new_context().new_page()
+        page = browser.new_context().new_page()
 
-        try:
-            page.goto(f"{URL_BASE}/estadoDiario", wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(3000)
-        except Exception as e:
-            log(f"⚠️ Bootstrap falló: {e}")
+        if not bootstrap(page):
             browser.close()
-            return nuevos_por_causa
+            return resultados, len(causas)
 
         for causa in causas:
             log(f"📂 {causa['alias']} (idCausa={causa['idCausa']})")
             escritos = obtener_escritos(page, causa)
             if escritos is None:
+                errores += 1
                 continue
 
-            escritos_hoy = [
+            en_ventana = [
                 e for e in escritos
                 if isinstance(e, dict)
+                and e.get("id") is not None
                 and isinstance(e.get("fechaIngreso"), (int, float))
-                and inicio_ms <= e["fechaIngreso"] < fin_ms
+                and e["fechaIngreso"] >= desde
             ]
+            vistos = vistos_de(estado.get(str(causa["idCausa"])))
+            nuevos = [e for e in en_ventana if str(e["id"]) not in vistos]
+            nuevos.sort(key=lambda e: e["fechaIngreso"])
 
-            key = str(causa["idCausa"])
-            ids_vistos = set(estado.get(key, {}).get("ids_vistos", []))
-            nuevos = [e for e in escritos_hoy if e.get("id") not in ids_vistos]
-
-            log(f"  → {len(escritos)} total, {len(escritos_hoy)} hoy, {len(nuevos)} nuevo(s)")
-
-            if nuevos:
-                nuevos_por_causa[causa["alias"]] = {"causa": causa, "escritos": nuevos}
-
-            ids_actualizados = ids_vistos | {e["id"] for e in escritos_hoy if e.get("id") is not None}
-            estado[key] = {
-                "alias": causa["alias"],
-                "ultimo_check": ahora_chile().strftime("%Y-%m-%d %H:%M:%S"),
-                "ids_vistos": sorted(ids_actualizados),
-            }
+            log(f"  → {len(escritos)} total, {len(en_ventana)} en ventana, {len(nuevos)} nuevo(s)")
+            resultados.append({
+                "causa": causa,
+                "nuevos": nuevos,
+                "ventana": {str(e["id"]): e["fechaIngreso"] for e in en_ventana},
+            })
 
         browser.close()
 
-    return nuevos_por_causa
+    return resultados, errores
 
 # ── Formateo ──────────────────────────────────────────────────────────────────
 def _safe_get(obj, *claves, default=""):
@@ -169,22 +209,20 @@ def _safe_get(obj, *claves, default=""):
         cur = cur.get(k)
         if cur is None:
             return default
-    return cur if cur is not None else default
+    return cur
 
-def formatear_mensaje(alias, data):
+def formatear_mensaje(causa, escritos):
     hoy   = ahora_chile().strftime("%d-%m-%Y")
-    causa = data["causa"]
-    escritos = data["escritos"]
     url   = f"{URL_BASE}/do_search?proc={causa['proc']}&idCausa={causa['idCausa']}"
     primer   = escritos[0] if escritos else {}
     rol      = primer.get("rolCausa", "")
     caratula = primer.get("caratulaCausa", "")
 
-    msg  = f"TDLC — Nuevos escritos al {hoy}\n"
+    msg  = f"TDLC - Nuevos escritos al {hoy}\n"
     msg += "=" * 60 + "\n\n"
-    msg += f"Causa: {alias}\n"
-    if rol:       msg += f"Rol: {rol}\n"
-    if caratula:  msg += f"Caratula: {caratula}\n"
+    msg += f"Causa: {causa['alias']}\n"
+    if rol:      msg += f"Rol: {rol}\n"
+    if caratula: msg += f"Carátula: {caratula}\n"
     msg += f"URL: {url}\n"
     msg += f"{len(escritos)} escrito(s) nuevo(s):\n\n"
 
@@ -196,7 +234,7 @@ def formatear_mensaje(alias, data):
         foja_s = f"{foja_i}-{e.get('fojaTerminoDoc')}" if foja_i is not None else "N/A"
 
         msg += f"  * {tipo}\n"
-        msg += f"    Referencia: {e.get('referencia','')}\n"
+        msg += f"    Referencia: {e.get('referencia', '')}\n"
         if parte: msg += f"    Presenta: {parte}\n"
         msg += f"    Fecha: {fmt_fecha_ms(e.get('fechaIngreso'))}\n"
         if cuad:  msg += f"    Cuaderno: {cuad}\n"
@@ -214,7 +252,7 @@ def enviar_email(mensaje, asunto, destinatarios):
     msg["To"]      = ", ".join(destinatarios)
     msg["Subject"] = asunto
     msg.attach(MIMEText(mensaje, "plain", "utf-8"))
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.starttls()
         server.login(EMAIL_FROM, GMAIL_PASSWORD)
         server.sendmail(EMAIL_FROM, destinatarios, msg.as_string())
@@ -223,47 +261,62 @@ def enviar_email(mensaje, asunto, destinatarios):
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     force = "--force" in sys.argv
-    init  = "--init"  in sys.argv
+    init  = "--init" in sys.argv
+    hoy   = ahora_chile().strftime("%d-%m-%Y")
 
     log(f"=== Revisión {ahora_chile().strftime('%d-%m-%Y %H:%M')} ===")
 
     causas = cargar_causas()
     estado = cargar_estado()
-    nuevos = revisar_causas(causas, estado)
-    guardar_estado(estado)
+    resultados, errores = revisar_causas(causas, estado)
 
-    total = sum(len(v["escritos"]) for v in nuevos.values())
+    total = 0
+    fallos_email = 0
+
+    for r in resultados:
+        causa  = r["causa"]
+        key    = str(causa["idCausa"])
+        nuevos = r["nuevos"]
+        vistos = vistos_de(estado.get(key))
+
+        marcar = True
+        if nuevos and not init:
+            total += len(nuevos)
+            try:
+                enviar_email(
+                    formatear_mensaje(causa, nuevos),
+                    f"TDLC - {len(nuevos)} escrito(s) nuevo(s) | {causa['alias'][:50]} | {hoy}",
+                    destinatarios_para(causa),
+                )
+            except Exception as e:
+                log(f"❌ Error email para {causa['alias']}: {e} (se reintentará en el próximo run)")
+                fallos_email += 1
+                marcar = False
+
+        if marcar:
+            vistos.update(r["ventana"])
+
+        estado[key] = {
+            "alias": causa["alias"],
+            "ultimo_check": ahora_chile().strftime("%Y-%m-%d %H:%M:%S"),
+            "vistos": podar(vistos),
+        }
+        guardar_estado(estado)  # tras cada causa, para no reenviar si el run se corta
 
     if init:
-        log(f"Modo --init: {total} escrito(s) registrado(s) sin alertar.")
-        return
-
-    if total == 0:
+        log("Modo --init: estado registrado sin alertar.")
+    elif total == 0:
         log("Sin escritos nuevos.")
         if force:
-            hoy = ahora_chile().strftime("%d-%m-%Y")
-            enviar_email(
-                f"TDLC — Test. Sin novedades al {hoy}",
-                f"TDLC — Test bot {hoy}",
-                EMAIL_TO_DEFAULT,
-            )
-        return
+            enviar_email(f"TDLC - Test. Sin novedades al {hoy}", f"TDLC - Test bot {hoy}", EMAIL_TO_DEFAULT)
+    else:
+        log(f"{total} escrito(s) nuevo(s) notificados.")
 
-    log(f"¡{total} escrito(s) nuevo(s)!")
-    hoy = ahora_chile().strftime("%d-%m-%Y")
-
-    for alias, data in nuevos.items():
-        causa = data["causa"]
-        n = len(data["escritos"])
-        destinatarios = destinatarios_para(causa)
-        try:
-            enviar_email(
-                formatear_mensaje(alias, data),
-                f"TDLC — {n} escrito(s) nuevo(s) | {alias[:50]} | {hoy}",
-                destinatarios,
-            )
-        except Exception as e:
-            log(f"❌ Error email para {alias}: {e}")
+    # Run en rojo si algo falló, para que se vea en Actions.
+    if errores:
+        log(f"❌ {errores} causa(s) no se pudieron consultar.")
+    if errores == len(causas) or fallos_email:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
