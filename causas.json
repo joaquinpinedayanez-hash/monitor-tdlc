@@ -1,32 +1,11 @@
 [
-  {
-    "alias": "C-546-2026 — FNE vs Delivery Hero (Pedidos Ya)",
-    "proc": 3,
-    "idCausa": 42572
-  },
-  {
-    "alias": "C-540-2025 D Requerimiento de la Fiscalía Nacional Economica contra Elaboradora de Alimentos Porvenir S.A. y otras",
-    "proc": 3,
-    "idCausa": 42536
-  },
-  {
-    "alias": "C-531-2025 D Requerimiento de la FNE contra Guido Condori Manuel y otros",
-    "proc": 3,
-    "idCausa": 42509
-  },
-  {
-    "alias": "C-518-2024 D Requerimiento de la FNE contra Dreams S.A. y otros",
-    "proc": 3,
-    "idCausa": 42477
-  },
-  {
-    "alias": "C-511-2024 D Requerimiento de la FNE contra Indura S.A. y otros",
-    "proc": 3,
-    "idCausa": 42445
-  },
-  {
-    "alias": "C-430-2021 D Requerimiento de la Fiscalía Nacional Económica contra Brinks Chile S.A. y otras",
-    "proc": 3,
-    "idCausa": 42290
-  }
+  {"idCausa": 42572, "proc": 3, "alias": "C-546-2026 — FNE vs Delivery Hero (Pedidos Ya)"},
+  {"idCausa": 42536, "proc": 3, "alias": "C-540-2025 D Requerimiento de la Fiscalía Nacional Economica contra Elaboradora de Alimentos Porvenir S.A. y otras"},
+  {"idCausa": 42509, "proc": 3, "alias": "C-531-2025 D Requerimiento de la FNE contra Guido Condori Manuel y otros"},
+  {"idCausa": 42477, "proc": 3, "alias": "C-518-2024 D Requerimiento de la FNE contra Dreams S.A. y otros"},
+  {"idCausa": 42445, "proc": 3, "alias": "C-511-2024 D Requerimiento de la FNE contra Indura S.A. y otros"},
+  {"idCausa": 42290, "proc": 3, "alias": "C-430-2021 D Requerimiento de la Fiscalía Nacional Económica contra Brinks Chile S.A. y otras"},
+  {"idCausa": 42513, "proc": 3, "alias": "C-533-2025 Requerimiento de la FNE contra Google LLC"},
+  {"idCausa": 42622, "proc": 3, "alias": "C-569-2026 Requerimiento de la FNE contra Apple Inc."},
+  {"idCausa": 42588, "proc": 3, "alias": "C-556-2026 Requerimiento de la FNE contra Pluxee Chile S.A. y otros"}
 ]
